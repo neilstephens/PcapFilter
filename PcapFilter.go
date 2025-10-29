@@ -16,17 +16,24 @@ import (
 func main() {
 	inputFile := flag.String("input", "", "Input pcap.gz file")
 	outputFile := flag.String("output", "", "Output pcap file")
-	bpfFilter := flag.String("filter", "", "Berkeley Packet Filter (e.g., 'tcp port 80')")
+	bpfFilter := flag.String("filter", "", "Classic Berkeley Packet Filter (cBPF tcpdump/libpcap capture filter) syntax (e.g., 'tcp port 80')")
+	program := flag.String("program", "", "Precompiled BPF program file. '-' for stdin (output of 'tcpdump -ddd ...')")
+
 	flag.Parse()
 
-	if *inputFile == "" || *outputFile == "" || *bpfFilter == "" {
-		fmt.Println("Usage: pcap-filter -input <input.pcap[ng][.gz]> -output <output.pcap> -filter <bpf-filter>")
+	if *inputFile == "" || *outputFile == "" || (*bpfFilter == "" && *program == "") {
+		fmt.Println("Usage: pcap-filter -input <input.pcap[ng][.gz]> -output <output.pcap> {-filter <bpf-filter> | -program <bpf-program-file>}")
 		fmt.Println("Example: pcap-filter -input capture.pcap.gz -output filtered.pcap -filter 'tcp port 443'")
 		flag.PrintDefaults()
 		os.Exit(1)
 	}
 
-	if err := filterPcap(*inputFile, *outputFile, *bpfFilter); err != nil {
+	if *bpfFilter != "" && *program != "" {
+		fmt.Println("Error: Specify either -filter or -program, not both.")
+		os.Exit(1)
+	}
+
+	if err := filterPcap(*inputFile, *outputFile, *bpfFilter, *program); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
@@ -34,7 +41,7 @@ func main() {
 	fmt.Println("Filtering complete!")
 }
 
-func filterPcap(inputPath, outputPath, bpfFilter string) error {
+func filterPcap(inputPath, outputPath, bpfFilter, program string) error {
 	// Open input file
 	inFile, err := os.Open(inputPath)
 	if err != nil {
@@ -48,10 +55,33 @@ func filterPcap(inputPath, outputPath, bpfFilter string) error {
 		return fmt.Errorf("failed to open packet data source: %w", err)
 	}
 
-	// Compile BPF filter
-	vm, err := MakeVMfromBPF(bpfFilter, pcapLinkType)
-	if err != nil {
-		return fmt.Errorf("failed to compile BPF filter: %w", err)
+	// Create BPF VM
+	var vm *bpf.VM
+	if bpfFilter == "" {
+		// Program must be provided
+		if program == "-" {
+			inFile := os.Stdin
+			vm, err = MakeVMfromBPFProgramFile(inFile)
+			if err != nil {
+				return fmt.Errorf("failed to create BPF VM from stdin: %w", err)
+			}
+		} else {
+			inFile, err := os.Open(program)
+			if err != nil {
+				return fmt.Errorf("failed to open BPF program file: %w", err)
+			}
+			defer inFile.Close()
+			vm, err = MakeVMfromBPFProgramFile(inFile)
+			if err != nil {
+				return fmt.Errorf("failed to create BPF VM from program file: %w", err)
+			}
+		}
+	} else {
+		// Create VM from BPF filter string
+		vm, err = MakeVMfromBPF(bpfFilter, pcapLinkType)
+		if err != nil {
+			return fmt.Errorf("failed to compile BPF filter: %w", err)
+		}
 	}
 
 	// Create output file
@@ -73,8 +103,9 @@ func filterPcap(inputPath, outputPath, bpfFilter string) error {
 	packetSource := gopacket.NewPacketSource(pcapPacketDataSource, pcapLinkType)
 
 	cookedOffset := 0
-	if pcapLinkType == layers.LinkTypeLinuxSLL {
+	if program == "" && pcapLinkType == layers.LinkTypeLinuxSLL {
 		fmt.Println("Warning: Hacking link header for Linux cooked-mode capture. This will break ethernet fields in the BPF filter.")
+		fmt.Println("Consider using a precompiled BPF program with -program instead of -filter.")
 		cookedOffset = 2 //Offset for protocol field in cooked header
 	}
 
@@ -153,11 +184,7 @@ func MakeVMfromBPF(bpfFilter string, linkType layers.LinkType) (*bpf.VM, error) 
 		return nil, fmt.Errorf("failed to compile BPF instructions: %w", err)
 	}
 
-	//print the compiled instructions for debugging
-	fmt.Println("Compiled BPF Instructions:")
-	for i, inst := range bpfInstructions {
-		fmt.Printf("%d: %+v\n", i, inst)
-	}
+	printInstructions(bpfInstructions)
 
 	vm, err := bpf.NewVM(bpfInstructions)
 	if err != nil {
@@ -165,4 +192,54 @@ func MakeVMfromBPF(bpfFilter string, linkType layers.LinkType) (*bpf.VM, error) 
 	}
 
 	return vm, nil
+}
+
+func MakeVMfromBPFProgramFile(inFile *os.File) (*bpf.VM, error) {
+	// Read BPF program from file
+	// first line is number of instructions
+	var instructionCount int
+	_, err := fmt.Fscanf(inFile, "%d\n", &instructionCount)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read instruction count from program file: %w", err)
+	}
+	var bpfInstructions []bpf.Instruction
+	for {
+		var raw bpf.RawInstruction
+		_, err := fmt.Fscanf(inFile, "%d %d %d %d\n", &raw.Op, &raw.Jt, &raw.Jf, &raw.K)
+		if err != nil {
+			break
+		}
+		bpfInstructions = append(bpfInstructions, raw.Disassemble())
+	}
+
+	printInstructions(bpfInstructions)
+
+	// Create BPF VM
+	vm, err := bpf.NewVM(bpfInstructions)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create BPF VM from program file: %w", err)
+	}
+
+	return vm, nil
+}
+
+func printInstructions(instructions []bpf.Instruction) {
+	//print the assembler for debugging
+	fmt.Println("BPF Assembler:")
+	for i, inst := range instructions {
+		fmt.Printf("(%03d) %+v\n", i, inst)
+	}
+	fmt.Println()
+	//print the raw code for debugging
+	rawInstructions, err := bpf.Assemble(instructions)
+	if err == nil {
+		fmt.Println("BPF raw decimal instructions (preceded by count):")
+		fmt.Printf("%d\n", len(rawInstructions))
+		for _, inst := range rawInstructions {
+			fmt.Printf("%d %d %d %d\n", inst.Op, inst.Jt, inst.Jf, inst.K)
+		}
+	} else {
+		fmt.Printf("Failed to assemble BPF instructions to raw: %v\n", err)
+	}
+	fmt.Println()
 }
