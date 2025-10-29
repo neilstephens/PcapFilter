@@ -153,18 +153,6 @@ func MakeVMfromBPF(bpfFilter string, linkType layers.LinkType) (*bpf.VM, error) 
 		return nil, fmt.Errorf("failed to compile BPF instructions: %w", err)
 	}
 
-	//if linkType == layers.LinkTypeLinuxSLL { //Encapsulation type: Linux cooked-mode capture v1
-	//	fmt.Println("Warning: Adjusting BPF instructions for Linux cooked-mode capture")
-	//	cookedInstruction, err := bpfInstructions[0].Assemble()
-	//	if err != nil {
-	//		return nil, fmt.Errorf("failed to assemble BPF instruction: %w", err)
-	//	}
-	//	//print the original instruction for debugging
-	//	fmt.Printf("Op: %d, Jt: %d, Jf: %d, K: %d\n", cookedInstruction.Op, cookedInstruction.Jt, cookedInstruction.Jf, cookedInstruction.K)
-	//	cookedInstruction.K = 14 //Offset for protocol field in cooked header
-	//	bpfInstructions[0] = cookedInstruction.Disassemble()
-	//}
-
 	//print the compiled instructions for debugging
 	fmt.Println("Compiled BPF Instructions:")
 	for i, inst := range bpfInstructions {
