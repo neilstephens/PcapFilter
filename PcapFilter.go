@@ -13,17 +13,27 @@ import (
 	"golang.org/x/net/bpf"
 )
 
+var (
+	debug bool
+	quiet bool
+)
+
 func main() {
-	inputFile := flag.String("input", "", "Input pcap.gz file")
 	outputFile := flag.String("output", "", "Output pcap file")
 	bpfFilter := flag.String("filter", "", "Classic Berkeley Packet Filter (cBPF tcpdump/libpcap capture filter) syntax (e.g., 'tcp port 80')")
 	program := flag.String("program", "", "Precompiled BPF program file. '-' for stdin (output of 'tcpdump -ddd ...')")
+	quietFlag := flag.Bool("quiet", false, "Suppress non-error output")
+	debugFlag := flag.Bool("debug", false, "Enable debug output")
+	microFlag := flag.Bool("microseconds", false, "Write output pcap with microsecond timestamps (default is nanoseconds)")
 
 	flag.Parse()
 
-	if *inputFile == "" || *outputFile == "" || (*bpfFilter == "" && *program == "") {
-		fmt.Println("Usage: pcap-filter -input <input.pcap[ng][.gz]> -output <output.pcap> {-filter <bpf-filter> | -program <bpf-program-file>}")
-		fmt.Println("Example: pcap-filter -input capture.pcap.gz -output filtered.pcap -filter 'tcp port 443'")
+	quiet = *quietFlag
+	debug = *debugFlag
+
+	if *outputFile == "" || (*bpfFilter == "" && *program == "" || flag.NArg() == 0) {
+		fmt.Println("Usage: pcap-filter -output <output.pcap> {-filter <bpf-filter> | -program <bpf-program-file>} <input.pcap[ng][.gz]> [<input2.pcap[ng][.gz]> ...]")
+		fmt.Println("Example: pcap-filter -output filtered.pcap -filter 'tcp port 443' capture.pcap next_capture.pcap")
 		flag.PrintDefaults()
 		os.Exit(1)
 	}
@@ -33,26 +43,67 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := filterPcap(*inputFile, *outputFile, *bpfFilter, *program); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+	// Open first input file to determine link type
+	pcapPacketDataSource, pcapLinkType, err := openPacketDataSource(flag.Args()[0], nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to open packet data source for %s: %s\n", flag.Args()[0], err.Error())
 		os.Exit(1)
 	}
 
-	fmt.Println("Filtering complete!")
+	inbuiltFilter := bool(*bpfFilter != "")
+	if inbuiltFilter && pcapLinkType == layers.LinkTypeLinuxSLL {
+		fmt.Println("Warning: Hacking link header for Linux cooked-mode capture. This will break ethernet fields in the BPF filter.")
+		fmt.Println("Consider using a precompiled BPF program with -program instead of -filter.")
+	}
+
+	// Prepare output pcap writer and BPF VM
+	pcapWriter, vm, err := prepToFilter(*outputFile, *bpfFilter, *program, pcapLinkType, *microFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error preparing to filter: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Process first input file
+	if !quiet {
+		fmt.Printf("Processing input file: %s\n", flag.Args()[0])
+	}
+	if err := filterPcap(pcapPacketDataSource, pcapLinkType, pcapWriter, vm, inbuiltFilter); err != nil {
+		fmt.Fprintf(os.Stderr, "Error processing file %s: %v\n", flag.Args()[0], err)
+	}
+
+	// Process remaining input files
+	for _, inputFile := range flag.Args()[1:] {
+		pcapPacketDataSource, pcapLinkType, err = openPacketDataSource(inputFile, &pcapLinkType)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to open packet data source for %s: %s\n", inputFile, err.Error())
+			continue
+		}
+		if !quiet {
+			fmt.Printf("Processing input file: %s\n", inputFile)
+		}
+		if err := filterPcap(pcapPacketDataSource, pcapLinkType, pcapWriter, vm, inbuiltFilter); err != nil {
+			fmt.Fprintf(os.Stderr, "Error processing file %s: %v\n", inputFile, err)
+		}
+	}
 }
 
-func filterPcap(inputPath, outputPath, bpfFilter, program string) error {
-	// Open input file
-	inFile, err := os.Open(inputPath)
-	if err != nil {
-		return fmt.Errorf("failed to open input file: %w", err)
-	}
-	defer inFile.Close()
+func prepToFilter(outputPath, bpfFilter, program string, pcapLinkType layers.LinkType, micro bool) (*pcapgo.Writer, *bpf.VM, error) {
 
-	// Open pcap reader
-	pcapPacketDataSource, pcapLinkType, err := openPacketDataSource(inFile)
+	// Create output file
+	outFile, err := os.Create(outputPath)
 	if err != nil {
-		return fmt.Errorf("failed to open packet data source: %w", err)
+		return nil, nil, fmt.Errorf("failed to create output file: %w", err)
+	}
+
+	// Create pcap writer
+	var pcapWriter *pcapgo.Writer
+	if micro {
+		pcapWriter = pcapgo.NewWriter(outFile)
+	} else {
+		pcapWriter = pcapgo.NewWriterNanos(outFile)
+	}
+	if err := pcapWriter.WriteFileHeader(65536, pcapLinkType); err != nil {
+		return nil, nil, fmt.Errorf("failed to write pcap header: %w", err)
 	}
 
 	// Create BPF VM
@@ -63,49 +114,37 @@ func filterPcap(inputPath, outputPath, bpfFilter, program string) error {
 			inFile := os.Stdin
 			vm, err = MakeVMfromBPFProgramFile(inFile)
 			if err != nil {
-				return fmt.Errorf("failed to create BPF VM from stdin: %w", err)
+				return nil, nil, fmt.Errorf("failed to create BPF VM from stdin: %w", err)
 			}
 		} else {
 			inFile, err := os.Open(program)
 			if err != nil {
-				return fmt.Errorf("failed to open BPF program file: %w", err)
+				return nil, nil, fmt.Errorf("failed to open BPF program file: %w", err)
 			}
-			defer inFile.Close()
 			vm, err = MakeVMfromBPFProgramFile(inFile)
 			if err != nil {
-				return fmt.Errorf("failed to create BPF VM from program file: %w", err)
+				return nil, nil, fmt.Errorf("failed to create BPF VM from program file: %w", err)
 			}
 		}
 	} else {
 		// Create VM from BPF filter string
 		vm, err = MakeVMfromBPF(bpfFilter, pcapLinkType)
 		if err != nil {
-			return fmt.Errorf("failed to compile BPF filter: %w", err)
+			return nil, nil, fmt.Errorf("failed to compile BPF filter: %w", err)
 		}
 	}
+	return pcapWriter, vm, nil
+}
 
-	// Create output file
-	outFile, err := os.Create(outputPath)
-	if err != nil {
-		return fmt.Errorf("failed to create output file: %w", err)
-	}
-	defer outFile.Close()
-
-	// Create pcap writer
-	pcapWriter := pcapgo.NewWriter(outFile)
-	if err := pcapWriter.WriteFileHeader(65536, pcapLinkType); err != nil {
-		return fmt.Errorf("failed to write pcap header: %w", err)
-	}
-
+func filterPcap(pcapPacketDataSource gopacket.PacketDataSource, pcapLinkType layers.LinkType, pcapWriter *pcapgo.Writer, vm *bpf.VM, inbuiltFilter bool) error {
 	// Stream packets and filter
 	packetCount := 0
 	matchedCount := 0
 	packetSource := gopacket.NewPacketSource(pcapPacketDataSource, pcapLinkType)
 
+	// Workaround for Linux cooked-mode captures using the inbuilt BPF filter compiler (which assumes Ethernet headers)
 	cookedOffset := 0
-	if program == "" && pcapLinkType == layers.LinkTypeLinuxSLL {
-		fmt.Println("Warning: Hacking link header for Linux cooked-mode capture. This will break ethernet fields in the BPF filter.")
-		fmt.Println("Consider using a precompiled BPF program with -program instead of -filter.")
+	if inbuiltFilter && pcapLinkType == layers.LinkTypeLinuxSLL {
 		cookedOffset = 2 //Offset for protocol field in cooked header
 	}
 
@@ -128,11 +167,19 @@ func filterPcap(inputPath, outputPath, bpfFilter, program string) error {
 		}
 	}
 
-	fmt.Printf("Total: %d packets processed, %d matched\n", packetCount, matchedCount)
+	if !quiet {
+		fmt.Printf("Total: %d packets processed, %d matched\n", packetCount, matchedCount)
+	}
 	return nil
 }
 
-func openPacketDataSource(inFile *os.File) (gopacket.PacketDataSource, layers.LinkType, error) {
+func openPacketDataSource(inputPath string, expectedLinkType *layers.LinkType) (gopacket.PacketDataSource, layers.LinkType, error) {
+	// Open input file
+	inFile, err := os.Open(inputPath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to open input file: %w", err)
+	}
+
 	//Try plain pcap first (handles uncompressed and gzip compressed)
 	var pcapPacketDataSource gopacket.PacketDataSource
 	var pcapLinkType layers.LinkType
@@ -148,7 +195,6 @@ func openPacketDataSource(inFile *os.File) (gopacket.PacketDataSource, layers.Li
 			if err3 != nil {
 				return nil, 0, fmt.Errorf("failed to create pcap/pcapng/gz reader: %w", err3)
 			}
-			defer gzReader.Close()
 			pcapngReader, err4 := pcapgo.NewNgReader(gzReader, pcapgo.DefaultNgReaderOptions)
 			if err4 != nil {
 				return nil, 0, fmt.Errorf("failed to create pcap/pcapng/gz reader: %w", err4)
@@ -163,6 +209,11 @@ func openPacketDataSource(inFile *os.File) (gopacket.PacketDataSource, layers.Li
 		pcapPacketDataSource = pcapReader
 		pcapLinkType = pcapReader.LinkType()
 	}
+
+	if expectedLinkType != nil && pcapLinkType != *expectedLinkType {
+		return nil, 0, fmt.Errorf("input link type mismatch (%s vs %s)", expectedLinkType.String(), pcapLinkType.String())
+	}
+
 	return pcapPacketDataSource, pcapLinkType, nil
 }
 
@@ -170,7 +221,7 @@ func MakeVMfromBPF(bpfFilter string, linkType layers.LinkType) (*bpf.VM, error) 
 
 	// Print a warning if link type is not Ethernet
 	if linkType != layers.LinkTypeEthernet {
-		fmt.Printf("Warning: Link type is %s, expected Ethernet. BPF filter may not work as expected.\n", linkType.String())
+		fmt.Fprintf(os.Stderr, "Warning: Link type is %s, expected Ethernet. BPF filter may not work as expected.\n", linkType.String())
 	}
 
 	// Compile BPF filter
@@ -224,6 +275,9 @@ func MakeVMfromBPFProgramFile(inFile *os.File) (*bpf.VM, error) {
 }
 
 func printInstructions(instructions []bpf.Instruction) {
+	if !debug {
+		return
+	}
 	//print the assembler for debugging
 	fmt.Println("BPF Assembler:")
 	for i, inst := range instructions {
