@@ -1,3 +1,7 @@
+// Copyright (c) 2025 Neil Stephens. All rights reserved.
+// Use of this source code is governed by an MIT license that can be
+// found in the LICENSE file.
+
 package main
 
 import (
@@ -26,15 +30,19 @@ func main() {
 	debugFlag := flag.Bool("debug", false, "Enable debug output")
 	microFlag := flag.Bool("microseconds", false, "Write output pcap with microsecond timestamps (default is nanoseconds)")
 
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: pcap-filter -output <output.pcap> {-filter <bpf-filter> | -program <bpf-program-file>} <input.pcap[ng][.gz]> [<input2.pcap[ng][.gz]> ...]\n")
+		fmt.Fprintf(os.Stderr, "Example: pcap-filter -output filtered.pcap -filter 'tcp port 443' capture.pcap next_capture.pcap\n")
+		flag.PrintDefaults()
+	}
+
 	flag.Parse()
 
 	quiet = *quietFlag
 	debug = *debugFlag
 
 	if *outputFile == "" || (*bpfFilter == "" && *program == "" || flag.NArg() == 0) {
-		fmt.Println("Usage: pcap-filter -output <output.pcap> {-filter <bpf-filter> | -program <bpf-program-file>} <input.pcap[ng][.gz]> [<input2.pcap[ng][.gz]> ...]")
-		fmt.Println("Example: pcap-filter -output filtered.pcap -filter 'tcp port 443' capture.pcap next_capture.pcap")
-		flag.PrintDefaults()
+		flag.Usage()
 		os.Exit(1)
 	}
 
